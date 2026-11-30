@@ -49,11 +49,10 @@ FIXED_SLOT_COORDS = [302.0, -508, 248.0]
 
 _cur_slot_name = None
 
-
 def setup():
     saved = bool(tc.boxes())
     if not saved:
-        print("[TRAY] No saved calibration found.")
+        print("No saved calibration found.")
     if not saved or input("\nCalibrate slots? (y/n): ").strip().lower() == "y":
         if not tc.calibrate() and not saved:
             return False
@@ -61,16 +60,15 @@ def setup():
 
     tracker = tc.get_tracker()
     if tracker.ref_corners is None:
-        print("\n[ARUCO] No reference ArUco pose found for tray tracking.")
+        print("\n No reference ArUco pose found for tray tracking.")
         if input("Do you want to calibrate the ArUco tray reference now? (y/n): ").strip().lower() == "y":
             from calibrate_aruco import calibrate_aruco_reference
             calibrate_aruco_reference()
 
     if not tc.start():
-        print("[TRAY] Cannot read tray camera or YOLO model.")
+        print(" Cannot read tray camera or YOLO model.")
         return False
     return True
-
 
 def get_live_slot_coords(slot_name):
     if slot_name is None:
@@ -88,7 +86,7 @@ def select_placement_slot():
         case "fixed":
             coords = [float(v) for v in FIXED_SLOT_COORDS]
             _cur_slot_name = FIXED_SLOT_NAME
-            print(f"[TRAY] Source=fixed  slot '{FIXED_SLOT_NAME}' @ {coords}")
+            print(f" Source=fixed  slot '{FIXED_SLOT_NAME}' @ {coords}")
             return FIXED_SLOT_NAME, coords
         case "camera":
             if _cur_slot_name is None:
@@ -98,7 +96,7 @@ def select_placement_slot():
             if _cur_slot_name is None:
                 return None, None
             coords = get_live_slot_coords(_cur_slot_name)
-            print(f"[TRAY] Source=camera (YOLO+ArUco)  slot '{_cur_slot_name}' @ live coords: {coords}")
+            print(f" Source=camera (YOLO+ArUco)  slot '{_cur_slot_name}' @ live coords: {coords}")
             return _cur_slot_name, coords
         case _:
             print(f"[TRAY] ERROR: unknown SLOT_SOURCE '{SLOT_SOURCE}'.")
@@ -361,7 +359,6 @@ def project_spatial_pixel(coords, camera_matrix, distortion, image_size):
         return None
     return int(round(u)), int(round(v))
 
-
 def draw_spatial_dot(frame, pixel, selected):
     if selected:
         cv.circle(frame, pixel, 5, (255, 255, 255), -1)
@@ -370,9 +367,22 @@ def draw_spatial_dot(frame, pixel, selected):
         cv.circle(frame, pixel, 4, (0, 0, 0), -1)
         cv.circle(frame, pixel, 2, (255, 255, 0), -1)
 
+def ensure_connected(client):
+    if client.connected and client.socket is not None:
+        return True
+    print("[ROBOT] Connection lost — reconnecting automatically...")
+    if client.socket is not None:
+        try:
+            client.socket.close()
+        except Exception:
+            pass
+        client.socket = None
+    return bool(client.connectV2())
+
+
 def local_move(orient, client, target_xyz, normalized_vector, save_protocol, file_path, conf=None, label=None):
 
-    global busy, times_sec, count
+    global busy, times_sec, count, _cur_slot_name
 
     with lock:
 
@@ -389,42 +399,38 @@ def local_move(orient, client, target_xyz, normalized_vector, save_protocol, fil
 
         try:
 
+            if not ensure_connected(client):
+                print("[ROBOT] Automatic reconnect failed — skipping pickup.")
+                return
+
             if not is_within_pickup_work_range(target_xyz):
                 print(f"[RANGE] Pickup skipped: robot XYZ outside work range: {target_xyz}")
                 return
 
             try:
-
+                _cur_slot_name = None
                 chosen_slot, coords = select_placement_slot()
 
                 if chosen_slot is None or coords is None:
-
-                    print(
-                        "[TRAY] ERROR: "
-                        "No placement slot."
-                    )
-
+                    print("[TRAY] ERROR: No placement slot.")
                     return
 
-                client.SetFreeSlot(
-                    coords
-                )
-
-                print(
-                    f"[TRAY] FreeSlot stored: "
-                    f"{client.FreeSlot}"
-                )
+                client.SetFreeSlot(coords)
+                print(f"[TRAY] FreeSlot stored: {client.FreeSlot}")
 
             except Exception as exc:
-
-                print(
-                    f"[TRAY] ERROR selecting "
-                    f"free slot: {exc}"
-                )
-
+                print(f"[TRAY] ERROR selecting free slot: {exc}")
                 return
 
             client.MoveHome()
+            if not client.connected:
+                print("[ROBOT] MoveHome lost connection — retrying reconnect once...")
+                if not ensure_connected(client):
+                    return
+                client.MoveHome()
+                if not client.connected:
+                    print("[ROBOT] MoveHome still disconnected — aborting pickup.")
+                    return
 
             print(
                 "[ROBOT] Starting PickUpSequence..."
@@ -437,6 +443,10 @@ def local_move(orient, client, target_xyz, normalized_vector, save_protocol, fil
                 orient,
                 normalized_vector
             )
+            if not client.connected:
+                print("[ROBOT] PickUpSequence disconnected — freeing reserved slot.")
+                started = False
+                return
 
             print(
                 "[ROBOT] PickUpSequence completed."
@@ -478,7 +488,7 @@ def local_move(orient, client, target_xyz, normalized_vector, save_protocol, fil
         finally:
             try:
                 if not finished:
-                    end_slot(chosen_slot, started)
+                    end_slot(chosen_slot if chosen_slot is not None else _cur_slot_name, started)
             finally:
                 with lock:
                     busy = False
@@ -486,11 +496,9 @@ def local_move(orient, client, target_xyz, normalized_vector, save_protocol, fil
 
 def choose_detection_model():
     model_by_input = {
-        # Original models disabled; retained here for reference.
         # "5": "v5",
         # "5s": "v5s",
         # "8": "v8",
-        # "11n": "11n",  # replaced by two explicit dataset choices
         "new5s": "new5s",
         "11n_small": "11n_small",
         "11nb": "11n_better",
@@ -543,7 +551,6 @@ def run():
                 if live_coords is not None:
                     client.FreeSlot = list(live_coords)
                     return list(live_coords)
-
             chosen_slot, coords = select_placement_slot()
             if coords is not None:
                 ref_map = tc.get_ref_robot_coords()

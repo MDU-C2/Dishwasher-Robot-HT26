@@ -7,26 +7,20 @@ import time
 import threading
 import cv2 as cv
 import numpy as np
-CAM = int(os.environ.get("TRAY_CAM", 1))
-YOLO_CONF = 0.35                                             
-OVERLAP_THRESH = 0.15                                                                      
-PIX = 40                                           
-FRAC = 0.15                                       
-BLUR = (7, 7)
-TRIES = 10
-DELAY = 1.0
-GAP = 0.5
-MAXAGE = 1.0
-RETRY = 5.0
-SCAN_DELAY = 1.5
-SCAN_FRAMES = 3
-REF_COUNTDOWN = 5
-REF_FRAMES = 10
-DIR = os.path.dirname(os.path.abspath(__file__))
-CFG = os.path.join(DIR, "slot_config.json")
-POS_CFG = os.path.join(DIR, "slot_positions.json")
-REF = os.path.join(DIR, "test_images", "empty_tray.jpg")
-BEST_PT = os.path.join(DIR, "best.pt")
+Cam = int(os.environ.get("TRAY_CAM", 1))
+Yolo_Conf = 0.35
+Overlap_Thresh = 0.25
+Tries = 10
+Delay = 1.0
+Gap = 0.5
+Maxage = 1.0
+Retry = 5.0
+Scan_delay = 1.5
+Scan_frames = 3
+Dir = os.path.dirname(os.path.abspath(__file__))
+CFG = os.path.join(Dir, "slot_config.json")
+POS_CFG = os.path.join(Dir, "slot_positions.json")
+BEST_PT = os.path.join(Dir, "best.pt")
 _X_VALS = [340.0, 420.0, 500.0, 580.0, 660.0]
 def _build_default_coords():
     coords = {}
@@ -77,7 +71,7 @@ def get_yolo_model():
     if _yolo_failed:
         return None
     if not os.path.exists(BEST_PT):
-        print(f"[TRAY YOLO WARNING] Model file not found at: {BEST_PT}. Falling back to image diff.")
+        print(f"[TRAY YOLO ERROR] Model file not found at: {BEST_PT}.")
         _yolo_failed = True
         return None
     try:
@@ -88,11 +82,10 @@ def get_yolo_model():
         _yolo_model = model
         return _yolo_model
     except Exception as exc:
-        print(f"[TRAY YOLO ERROR] Could not initialize YOLO: {exc}. Falling back to image diff.")
+        print(f"[TRAY YOLO ERROR] Could not initialize YOLO: {exc}.")
         _yolo_failed = True
         return None
 _cap = None
-_ref = None
 _frame = None
 _view = None
 _boxes = None
@@ -100,11 +93,13 @@ _st = {}
 _cam = {}                                                    
 _detected_cups = []                                                          
 _lock = threading.RLock()
+_scan_lock = threading.Lock()
 _ul = threading.Lock()
 _fl = threading.Lock()
 _thr = None
 _scan_thr = None
 _pending_check = {}
+_one_shot_done = set()
 _go = False
 _lost = False
 _last = None
@@ -142,7 +137,7 @@ def _backends():
         return [cv.CAP_AVFOUNDATION, cv.CAP_ANY]
     return [cv.CAP_ANY]
 def _open():
-    search_indices = [CAM] + [i for i in [0, 1, 2] if i != CAM]
+    search_indices = [Cam] + [i for i in [0, 1, 2] if i != Cam]
     for idx in search_indices:
         for be in _backends():
             t = time.time()
@@ -195,7 +190,7 @@ def _up():
             _cap = _open()
             if _cap is None:
                 _next = time.time() + RETRY
-                _warn("open", f"[TRAY ERROR] Cannot open camera {CAM}.")
+                _warn("open", f"[TRAY ERROR] Cannot open camera {Cam}.")
                 return False
         if _thr is None or not _thr.is_alive():
             _go = True
@@ -217,7 +212,7 @@ def _grab(wait=0.05, n=1):
     while len(fs) < n and time.time() < deadline:
         with _fl:
             f, t = _last, _t
-        if f is not None and time.time() - t < MAXAGE and t not in seen_ts:
+        if f is not None and time.time() - t < Maxage and t not in seen_ts:
             seen_ts.add(t)
             fs.append(f.astype(np.float32))
         else:
@@ -227,19 +222,12 @@ def _grab(wait=0.05, n=1):
         return None
     _frame = (np.mean(fs, axis=0).astype(np.uint8) if len(fs) > 1 else fs[0].astype(np.uint8))
     return _frame
-def _diff(a, b):
-    a, b = [cv.GaussianBlur(cv.cvtColor(x, cv.COLOR_BGR2GRAY), BLUR, 0).astype(np.float32) for x in (a, b)]
-    return float(np.mean(np.abs((b - b.mean()) - (a - a.mean())) > PIX))
 def _box_overlap_check(slot_box, cup_box):
-\
-\
-\
     sx1, sy1, sx2, sy2 = slot_box
     cx1, cy1, cx2, cy2 = cup_box
     cup_mid_x = (cx1 + cx2) / 2.0
     cup_mid_y = (cy1 + cy2) / 2.0
-    if sx1 <= cup_mid_x <= sx2 and sy1 <= cup_mid_y <= sy2:
-        return True, 1.0
+    center_in = (sx1 <= cup_mid_x <= sx2 and sy1 <= cup_mid_y <= sy2)
     inter_x1 = max(sx1, cx1)
     inter_y1 = max(sy1, cy1)
     inter_x2 = min(sx2, cx2)
@@ -247,15 +235,47 @@ def _box_overlap_check(slot_box, cup_box):
     inter_w = max(0, inter_x2 - inter_x1)
     inter_h = max(0, inter_y2 - inter_y1)
     inter_area = inter_w * inter_h
-    if inter_area <= 0:
-        return False, 0.0
     cup_area = max(1, (cx2 - cx1) * (cy2 - cy1))
     ratio = inter_area / float(cup_area)
-    return (ratio >= OVERLAP_THRESH), ratio
+    return (center_in or ratio >= Overlap_Thresh), ratio
+
+def _assign_cups_to_slots(clamped_boxes, detected_cups):
+    """Assign each detected cup to at most one slot (highest overlap, then center distance)."""
+    assigned = {}
+    for (cx1, cy1, cx2, cy2, conf, label) in detected_cups:
+        cup_mid_x = (cx1 + cx2) / 2.0
+        cup_mid_y = (cy1 + cy2) / 2.0
+        best_slot = None
+        best_score = None
+        for k, sb in clamped_boxes.items():
+            sx1, sy1, sx2, sy2 = sb
+            match, ratio = _box_overlap_check(sb, (cx1, cy1, cx2, cy2))
+            if not match:
+                continue
+            center_in = (sx1 <= cup_mid_x <= sx2 and sy1 <= cup_mid_y <= sy2)
+            slot_mid_x = (sx1 + sx2) / 2.0
+            slot_mid_y = (sy1 + sy2) / 2.0
+            dist_sq = (cup_mid_x - slot_mid_x) ** 2 + (cup_mid_y - slot_mid_y) ** 2
+            score = (1 if center_in else 0, ratio, -dist_sq)
+            if best_score is None or score > best_score:
+                best_score = score
+                best_slot = k
+        if best_slot is not None:
+            assigned[best_slot] = max(assigned.get(best_slot, 0.0), conf)
+    return assigned
+SLOT_PRIORITY = [f"slot_{i}" for i in range(12, 18)] + [f"slot_{i}" for i in range(1, 7)] + [f"slot_{i}" for i in range(7, 12)]
+ONE_SHOT_SLOTS = {"slot_12", "slot_13"}
+
+def _ordered_slots(curr_boxes):
+    """Return slot names in collision-free placement order (12-17, 1-6, 7-11, then any others)."""
+    ordered = [n for n in SLOT_PRIORITY if n in curr_boxes]
+    ordered.extend(n for n in curr_boxes if n not in ordered)
+    return ordered
+
 def _nxt():
     coords = dynamic_robot_coords()
     curr_boxes = dynamic_boxes()
-    for n in curr_boxes:
+    for n in _ordered_slots(curr_boxes):
         if _st.get(n) == "free" and n in coords:
             return n
     return None
@@ -303,28 +323,27 @@ def _draw():
     cv.putText(v, status_text, (10, 25), cv.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
     _view = v
 def _scan(n=1, wait=0.05, quiet=False):
-\
-\
-\
-\
-    global _detected_cups, _ref
-    f = _grab(wait, n)
-    if f is None:
-        return False
-    fh, fw = f.shape[:2]
+    global _detected_cups
+    with _scan_lock:
+        f = _grab(wait, n)
+        if f is None:
+            return False
+        fh, fw = f.shape[:2]
 
-    # Track ArUco marker attached to tray
-    _tracker.detect(f)
+        _tracker.detect(f)
 
-    model = get_yolo_model()
-    results = {}
-    detected_cups = []
-    out = []
-    curr_boxes = dynamic_boxes()
+        model = get_yolo_model()
+        if model is None:
+            _warn("noyolo", "[TRAY YOLO ERROR] YOLO model not available.")
+            return False
 
-    if model is not None:
+        results = {}
+        detected_cups = []
+        out = []
+        curr_boxes = dynamic_boxes()
+
         try:
-            pred = model.predict(f, conf=YOLO_CONF, verbose=False)[0]
+            pred = model.predict(f, conf=Yolo_Conf, verbose=False)[0]
             boxes_data = pred.boxes
             if boxes_data is not None and len(boxes_data) > 0:
                 for b in boxes_data:
@@ -333,114 +352,128 @@ def _scan(n=1, wait=0.05, quiet=False):
                     cls_id = int(b.cls[0].cpu().numpy())
                     label = model.names.get(cls_id, "cup")
                     detected_cups.append((int(xyxy[0]), int(xyxy[1]), int(xyxy[2]), int(xyxy[3]), conf, label))
+            clamped_boxes = {}
             for k, (x1, y1, x2, y2) in curr_boxes.items():
-                if not (0 <= x1 < x2 <= fw and 0 <= y1 < y2 <= fh):
+                x1c, y1c = max(0, x1), max(0, y1)
+                x2c, y2c = min(fw, x2), min(fh, y2)
+                if not (x1c < x2c and y1c < y2c):
                     results[k] = "unknown"
                     out.append(f"{k} unknown")
                     continue
-                cup_found = False
-                matched_conf = 0.0
-                for (cx1, cy1, cx2, cy2, conf, label) in detected_cups:
-                    match, ratio = _box_overlap_check((x1, y1, x2, y2), (cx1, cy1, cx2, cy2))
-                    if match:
-                        cup_found = True
-                        matched_conf = max(matched_conf, conf)
-                if cup_found:
+                clamped_boxes[k] = (x1c, y1c, x2c, y2c)
+            slot_confs = _assign_cups_to_slots(clamped_boxes, detected_cups)
+            for k in clamped_boxes:
+                if k in slot_confs:
                     results[k] = "occupied"
-                    out.append(f"{k} occupied ({matched_conf:.0%})")
+                    out.append(f"{k} occupied ({slot_confs[k]:.0%})")
                 else:
                     results[k] = "free"
                     out.append(f"{k} free")
         except Exception as exc:
-            print(f"[TRAY YOLO ERROR] Inference failed: {exc}. Falling back to diff.")
-            model = None                               
-    if model is None:
+            print(f"[TRAY YOLO ERROR] Inference failed: {exc}.")
+            return False
         with _lock:
-            if _ref is None and os.path.exists(REF):
-                _ref = cv.imread(REF)
-            ref = _ref
-        if ref is None:
-            _warn("ref", "[TRAY ERROR] No reference image available for fallback. Calibrate.")
-            return False
-        if f.shape != ref.shape:
-            _warn("size", "[TRAY ERROR] Camera size changed. Calibrate.")
-            return False
-        for k, (x1, y1, x2, y2) in boxes().items():
-            if not (0 <= x1 < x2 <= fw and 0 <= y1 < y2 <= fh):
-                results[k] = "unknown"
-                out.append(f"{k} unknown")
-                continue
-            r = _diff(ref[y1:y2, x1:x2], f[y1:y2, x1:x2])
-            results[k] = "free" if r < FRAC else "occupied"
-            out.append(f"{k} {results[k]} ({r:.0%})")
-    with _lock:
-        prev = dict(_cam)
-        _cam.update(results)
-        _detected_cups = detected_cups
-        if not quiet or prev != _cam:
-            print("[SCAN-YOLO] " + ", ".join(out))
-    return True
+            prev = dict(_cam)
+            _cam.update(results)
+            _detected_cups = detected_cups
+            # if not quiet or prev != _cam:
+            #     print("[SCAN-YOLO] " + ", ".join(out))
+        return True
 def rescan():
     if not _scan():
         return False
     with _lock:
         for n in boxes():
-            if _st.get(n) != "sent":
+            if n in _one_shot_done:
+                _st[n] = "full"
+            elif _st.get(n) != "sent":
                 _st[n] = "free" if _cam.get(n) == "free" else "full"
         _draw()
     return True
 def start():
     with _lock:
         _st.clear()
+        _pending_check.clear()
+        _one_shot_done.clear()
     return rescan()
-def take():
-\
-\
-\
-    if SCAN_DELAY > 0:
-        time.sleep(SCAN_DELAY)
-    if not _scan(n=SCAN_FRAMES, wait=0.05):
+def has_free_slot():
+    coords = get_ref_robot_coords()
+    b = boxes()
+    with _lock:
+        for n in _ordered_slots(b):
+            if n in _one_shot_done:
+                continue
+            if _st.get(n) in (None, "free") and n in coords:
+                return True
+    if rescan():
+        with _lock:
+            for n in _ordered_slots(b):
+                if n in _one_shot_done:
+                    continue
+                if _st.get(n) in (None, "free") and n in coords:
+                    return True
+    return False
+def take(delay=0.0, frames=2):
+    if delay > 0:
+        time.sleep(delay)
+    if not _scan(n=frames, wait=0.02):
         print("[TRAY] Scan failed — cannot confirm slot occupancy.")
         return None
     coords = dynamic_robot_coords()
     curr_boxes = dynamic_boxes()
     with _lock:
-        for n in curr_boxes:
+        for slot in curr_boxes:
+            if slot in _one_shot_done:
+                _st[slot] = "full"
+                continue
+            if _st.get(slot) == "sent":
+                continue
+            _st[slot] = "full" if _cam.get(slot) == "occupied" else "free"
+        skipped = []
+        for n in _ordered_slots(curr_boxes):
+            if n in _one_shot_done:
+                skipped.append(f"{n}(one-shot done)")
+                continue
             if _st.get(n) not in (None, "free"):
+                skipped.append(f"{n}(st={_st.get(n)})")
                 continue
             if _cam.get(n) == "occupied":
+                skipped.append(f"{n}(cam=occupied)")
                 continue
             if n not in coords:
+                skipped.append(f"{n}(no coords)")
                 continue
             _st[n] = "sent"
             _draw()
+            if skipped:
+                print(f"[TRAY] Skipped before '{n}': {', '.join(skipped)}")
             print(f"[TRAY] Slot '{n}' reserved @ {coords[n]}  |  next free: {_nxt()}")
             return n, [float(v) for v in coords[n]]
     print("[TRAY] No free slot available.")
     return None
-reserve = take                                              
+reserve = take
 def _scanner_loop():
     while _go:
-        with _lock:
-            pending = dict(_pending_check)
-
         if _scan(n=1, wait=0.05, quiet=True):
             now = time.time()
             with _lock:
-                # 1. Real-time slot state sync: update any slot that is not currently 'sent' (in motion)
                 for slot in dynamic_boxes():
+                    if slot in _one_shot_done:
+                        _st[slot] = "full"
+                        continue
                     if _st.get(slot) == "sent":
                         continue
                     cam_state = _cam.get(slot, "free")
                     if cam_state == "occupied":
                         _st[slot] = "full"
                     else:
-                        # Automatically frees up the slot when a cup is removed!
                         _st[slot] = "free"
 
-                # 2. Handle pending placement verifications
                 for n, deadline in list(_pending_check.items()):
-                    if _cam.get(n) == "occupied":
+                    if n in _one_shot_done:
+                        _st[n] = "full"
+                        del _pending_check[n]
+                    elif _cam.get(n) == "occupied":
                         _st[n] = "full"
                         del _pending_check[n]
                         print(f"[TRAY] ✓ Cup confirmed by YOLO in '{n}'.")
@@ -448,25 +481,31 @@ def _scanner_loop():
                         _st[n] = "free"
                         del _pending_check[n]
                         print(f"[TRAY] ✗ Cup not seen in '{n}' — slot freed for reuse.")
-
                 _draw()
-
-        time.sleep(GAP)
+        time.sleep(Gap)
 def done(n):
-    deadline = time.time() + DELAY + TRIES * GAP
+    if n in ONE_SHOT_SLOTS:
+        with _lock:
+            _one_shot_done.add(n)
+            _pending_check.pop(n, None)
+            _st[n] = "full"
+            _draw()
+        print(f"[TRAY] '{n}' marked full (one-shot slot; will not re-run).")
+        return
+    deadline = time.time() + Delay + Tries * Gap
     with _lock:
         _pending_check[n] = deadline
-    print(f"[TRAY] Queued '{n}' for YOLO cup-placement verification (deadline in {TRIES * GAP:.0f}s).")
+    print(f"[TRAY] Queued '{n}' for YOLO cup-placement verification (deadline in {Tries * Gap:.0f}s).")
 def free(n):
     with _lock:
         if _st.get(n) == "sent":
             _st[n] = "free"
             _draw()
             print(f"[TRAY] Slot '{n}' returned to free (motion aborted).")
-drop = free                                              
+drop = free
 def verify(n):
     with _lock:
-        ok = _scan(n=SCAN_FRAMES, wait=0.05)
+        ok = _scan(n=Scan_frames, wait=0.05)
         _draw()
         if not ok:
             return None
@@ -475,7 +514,12 @@ def verify(n):
             return True
         return False
 def view():
-    _scan(n=1, wait=0.01, quiet=True)
+    _up()
+    with _fl:
+        f = _last
+    if f is not None:
+        with _scan_lock:
+            _tracker.detect(f)
     _draw()
     return _view
 def close():
@@ -527,8 +571,8 @@ def _click(img):
     cv.waitKey(1)
     return bx
 def calibrate():
-    global _boxes, _ref
-    print("[TRAY] Keep tray empty and arm out of view.")
+    global _boxes
+    print("[TRAY] Draw slot boxes on the tray view.")
     img = _grab(1.5, 5)
     if img is None:
         return False
@@ -536,40 +580,12 @@ def calibrate():
     if not bx:
         print("[TRAY] No slots drawn. Nothing saved.")
         return False
-    print(f"[TRAY] Reference capture in {REF_COUNTDOWN}s — keep tray empty.")
-    win_ref = "Reference preview — clear tray then wait"
-    cv.namedWindow(win_ref, cv.WINDOW_NORMAL)
-    deadline = time.time() + REF_COUNTDOWN
-    while time.time() < deadline:
-        remaining = int(deadline - time.time()) + 1
-        with _fl:
-            live = _last
-        if live is not None:
-            preview = live.copy()
-            for i, (x1, y1, x2, y2) in enumerate(bx):
-                cv.rectangle(preview, (x1, y1), (x2, y2), (0, 220, 60), 2)
-                cv.putText(preview, f"slot_{i+1}", (x1, max(y1 - 6, 12)),
-                           cv.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
-            cv.putText(preview, f"Capturing reference in {remaining}s ...",
-                       (10, 40), cv.FONT_HERSHEY_SIMPLEX, 1.0, (0, 60, 255), 2)
-            cv.imshow(win_ref, preview)
-        cv.waitKey(100)
-    cv.destroyWindow(win_ref)
-    cv.waitKey(1)
-    print(f"[TRAY] Capturing reference ({REF_FRAMES} frames averaged)...")
-    ref = _grab(1.5, REF_FRAMES)
-    if ref is None:
-        return False
-    os.makedirs(os.path.dirname(REF), exist_ok=True)
-    if not cv.imwrite(REF, ref):
-        print("[TRAY ERROR] Cannot save reference image.")
-        return False
     cfg = {f"slot_{i + 1}": b for i, b in enumerate(bx)}
     with open(CFG, "w") as f:
         json.dump(cfg, f, indent=4)
     with _lock:
-        _boxes, _ref = cfg, ref
+        _boxes = cfg
         _st.clear()
         _cam.clear()
-    print(f"[TRAY] Saved {len(cfg)} slot(s) + reference image.")
+    print(f"[TRAY] Saved {len(cfg)} slot(s).")
     return True

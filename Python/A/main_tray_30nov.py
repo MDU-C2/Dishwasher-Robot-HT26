@@ -1,8 +1,3 @@
-"""Unified entry: main_tray1029 3D + A1119 YOLO/ArUco tray detection.
-
-Uses the fixed HT below; legacy calibration-point files are not read.
-"""
-
 import cv2 as cv
 import numpy as np
 import depthai as dai
@@ -10,7 +5,12 @@ import time
 from updated_communication import Communication
 import camera_setup as cs
 import test_protocol as tp
-import tray_camera_yolo as tc
+try:
+    import tray_camera_yolo2 as tc
+except ModuleNotFoundError as exc:
+    if exc.name != "tray_camera_yolo2":
+        raise
+    import tray_camera_yolo as tc
 import threading
 
 try:
@@ -27,28 +27,19 @@ times_sec = []
 
 lock = threading.RLock()
 
-
-
-
-
-
 def build_homogeneous(rotation_matrix, translation_vector):
     T_camera_to_base_effector = np.eye(4)
     T_camera_to_base_effector[:3, :3] = rotation_matrix
     T_camera_to_base_effector[:3, 3] = translation_vector.reshape(3)
     return T_camera_to_base_effector
 
-
 def x_compensate(x):
     y = 1.4018216887159423 * x + -198.52114324095436
     return y
 
-
 def z_compensate(z):
-    """HT Z in, compensated Z out. 35 pairs, 2026-10-23, HT_New_Run2_Mean."""
     y = -0.0245556184637862 * z + 53.3973105975510762
     return y
-
 
 def robot_xyz_from_relations(x, y, z, homogeneous):
     point = np.array([x, y, z, 1.0], dtype=np.float64)
@@ -61,53 +52,66 @@ SLOT_SOURCE = "camera"
 FIXED_SLOT_NAME = "slot_1"
 FIXED_SLOT_COORDS = [302.0, -508, 248.0]
 
-_cur = None
-
+_cur_slot_name = None
+_leave_dispatched = False
 
 def setup():
     saved = bool(tc.boxes())
     if not saved:
-        print("[TRAY] No saved calibration found.")
+        print("No saved calibration found.")
     if not saved or input("\nCalibrate slots? (y/n): ").strip().lower() == "y":
         if not tc.calibrate() and not saved:
             return False
     tc.report()
 
-    # ArUco tracking check
     tracker = tc.get_tracker()
     if tracker.ref_corners is None:
-        print("\n[ARUCO] No reference ArUco pose found for tray tracking.")
+        print("\n No reference ArUco pose found for tray tracking.")
         if input("Do you want to calibrate the ArUco tray reference now? (y/n): ").strip().lower() == "y":
             from calibrate_aruco import calibrate_aruco_reference
             calibrate_aruco_reference()
 
     if not tc.start():
-        print("[TRAY] Cannot read tray camera or YOLO model.")
+        print(" Cannot read tray camera or YOLO model.")
         return False
     return True
 
+def get_live_slot_coords(slot_name):
+    if slot_name is None:
+        return None
+    if SLOT_SOURCE == "fixed":
+        return [float(v) for v in FIXED_SLOT_COORDS]
+    dyn = tc.dynamic_robot_coords()
+    if slot_name in dyn:
+        return [float(v) for v in dyn[slot_name]]
+    return None
 
 def select_placement_slot():
-    global _cur
+    global _cur_slot_name
     match SLOT_SOURCE:
         case "fixed":
             coords = [float(v) for v in FIXED_SLOT_COORDS]
-            print(f"[TRAY] Source=fixed  slot '{FIXED_SLOT_NAME}' @ {coords}")
+            _cur_slot_name = FIXED_SLOT_NAME
+            print(f" Source=fixed  slot '{FIXED_SLOT_NAME}' @ {coords}")
             return FIXED_SLOT_NAME, coords
         case "camera":
-            _cur = _cur or tc.take()
-            if _cur is None:
+            if _cur_slot_name is None:
+                res = tc.take()
+                if res is not None:
+                    _cur_slot_name = res[0]
+            if _cur_slot_name is None:
                 return None, None
-            print(f"[TRAY] Source=camera (YOLO)  slot '{_cur[0]}' @ {_cur[1]}")
-            return _cur[0], list(_cur[1])
+            coords = get_live_slot_coords(_cur_slot_name)
+            print(f" Source=camera (YOLO+ArUco)  slot '{_cur_slot_name}' @ live coords: {coords}")
+            return _cur_slot_name, coords
         case _:
             print(f"[TRAY] ERROR: unknown SLOT_SOURCE '{SLOT_SOURCE}'.")
             return None, None
 
-
 def end_slot(name, check):
-    global _cur
-    _cur = None
+    global _cur_slot_name, _leave_dispatched
+    _cur_slot_name = None
+    _leave_dispatched = False
     if SLOT_SOURCE != "camera" or name is None:
         return
     if check:
@@ -115,24 +119,17 @@ def end_slot(name, check):
     else:
         tc.free(name)
 
-
 LEFT_ENTRY_CAMERA_XYZ_MM = np.array(
     [-302.0, -147.0899, 407.3541],
     dtype=np.float64,
 )
 
-
 MAX_PICKUP_X_MM = 600.0
 MIN_PICKUP_Y_MM = -50.0
 PICKUP_RANGE_TOLERANCE_MM = 15.0
 
-
 def is_within_pickup_work_range(robot_xyz):
-    """Accept compensated robot X/Y within 15 mm past the nominal workspace.
-
-    Nominal limits remain X <= 600 and Y >= -50. With tolerance, the inclusive
-    limits are X <= 615 and Y >= -65.
-    """
+    
     if robot_xyz is None or len(robot_xyz) < 2:
         return False
     x, y = float(robot_xyz[0]), float(robot_xyz[1])
@@ -142,13 +139,11 @@ def is_within_pickup_work_range(robot_xyz):
         and y >= MIN_PICKUP_Y_MM - PICKUP_RANGE_TOLERANCE_MM
     )
 
-
 TARGET_HOLD_RADIUS_MM = 40.0
 TARGET_SWITCH_MARGIN_MM = 30.0
 TARGET_MISS_LIMIT = 3
 GRASP_FRAME_COUNT = 5
 SAME_CUP_DISTANCE_MM = 25.0
-
 
 def _entry_reference():
     if LEFT_ENTRY_CAMERA_XYZ_MM is None:
@@ -157,7 +152,6 @@ def _entry_reference():
     if not np.isfinite(reference).all():
         return None
     return reference
-
 
 def _eligible_targets(detections, labels, homogeneous, reference):
     eligible = []
@@ -177,7 +171,6 @@ def _eligible_targets(detections, labels, homogeneous, reference):
         eligible.append((det, point, distance))
     return eligible
 
-
 def select_nearest_target(detections, labels, homogeneous):
     reference = _entry_reference()
     if reference is None:
@@ -187,15 +180,7 @@ def select_nearest_target(detections, labels, homogeneous):
         return None
     return min(eligible, key=lambda item: item[2])[0]
 
-
 def track_selected_target(detections, labels, homogeneous, held_xyz=None, missed_frames=0):
-    """Keep the red box on the current cup until another cup is 30 mm closer.
-
-    A detection within 40 mm of the previous camera point is the same cup.
-    If that ball is empty but a cup is still visible, move the anchor to the
-    nearest cup and keep collecting. A miss is counted only when no eligible
-    cup is visible. Up to 3 such frames keep the remembered point and samples.
-    """
     reference = _entry_reference()
     if reference is None:
         return None, None, 0, False
@@ -230,19 +215,16 @@ def track_selected_target(detections, labels, homogeneous, held_xyz=None, missed
             if missed_frames <= TARGET_MISS_LIMIT:
                 print(
                     f"[SELECT] Held cup missing {missed_frames}/{TARGET_MISS_LIMIT}. "
-                    "Keeping the current window."
                 )
                 return None, held, missed_frames, True
             print(
                 f"[SELECT] Held cup missing for more than {TARGET_MISS_LIMIT} frames. "
-                "Clearing the window."
             )
             return None, None, 0, False
         chosen = min(eligible, key=lambda item: item[2])
         gap = float(np.linalg.norm(chosen[1] - held))
         print(
             f"[SELECT] Held point is {gap:.1f} mm from the nearest cup. "
-            "Moving the anchor and keeping the window."
         )
         return chosen[0], chosen[1], 0, True
 
@@ -251,11 +233,9 @@ def track_selected_target(detections, labels, homogeneous, held_xyz=None, missed
     chosen = min(eligible, key=lambda item: item[2])
     return chosen[0], chosen[1], 0, True
 
-
 def camera_xyz_of(detection):
     coords = detection.spatialCoordinates
     return np.array([coords.x, coords.y, coords.z], dtype=np.float64)
-
 
 def grasp_sample_matches(samples, label, camera_xyz):
     if not samples:
@@ -265,13 +245,10 @@ def grasp_sample_matches(samples, label, camera_xyz):
     center = np.median(np.vstack([sample["xyz"] for sample in samples]), axis=0)
     return float(np.linalg.norm(camera_xyz - center)) <= SAME_CUP_DISTANCE_MM
 
-
 def median_grasp_xyz(samples):
     return np.median(np.vstack([sample["xyz"] for sample in samples]), axis=0)
 
-
 def update_grasp_samples(samples, selected_target, labels, keep_samples, accept_sample, busy):
-    """Apply one frame to the 5-frame window. A short tracking gap keeps the samples."""
     if busy or (selected_target is None and not keep_samples):
         return []
     if selected_target is None or not accept_sample:
@@ -303,13 +280,7 @@ def update_grasp_samples(samples, selected_target, labels, keep_samples, accept_
         print("[FRAME] 5/5 ready. Automatic pick will send the median.")
     return samples
 
-
 def load_preview_projection(device, width, height, model_name):
-    """Intrinsics for the preview this model actually displays.
-
-    v5 keeps the default center crop of 720p. new5s, 11n_small and 11n_better stretch 1080p to the
-    network size. The dot uses these intrinsics only; camera XYZ is unchanged.
-    """
     calibration = device.readCalibration()
     distortion = np.asarray(
         calibration.getDistortionCoefficients(dai.CameraBoardSocket.RGB),
@@ -374,9 +345,7 @@ def load_preview_projection(device, width, height, model_name):
     )
     return matrix, distortion
 
-
 def project_spatial_pixel(coords, camera_matrix, distortion, image_size):
-    """Draw spatial XYZ on the preview. Detection Y is up; image Y is down."""
     height, width = image_size
     if not np.isfinite([coords.x, coords.y, coords.z]).all() or coords.z <= 0:
         return None
@@ -397,9 +366,7 @@ def project_spatial_pixel(coords, camera_matrix, distortion, image_size):
         return None
     return int(round(u)), int(round(v))
 
-
 def draw_spatial_dot(frame, pixel, selected):
-    """Red dot: the selected camera point. Cyan dot: every other detection."""
     if selected:
         cv.circle(frame, pixel, 5, (255, 255, 255), -1)
         cv.circle(frame, pixel, 3, (0, 0, 255), -1)
@@ -407,10 +374,22 @@ def draw_spatial_dot(frame, pixel, selected):
         cv.circle(frame, pixel, 4, (0, 0, 0), -1)
         cv.circle(frame, pixel, 2, (255, 255, 0), -1)
 
+def ensure_connected(client):
+    if client.connected and client.socket is not None:
+        return True
+    print("[ROBOT] Connection lost — reconnecting automatically...")
+    if client.socket is not None:
+        try:
+            client.socket.close()
+        except Exception:
+            pass
+        client.socket = None
+    return bool(client.connectV2())
+
 
 def local_move(orient, client, target_xyz, normalized_vector, save_protocol, file_path, conf=None, label=None):
 
-    global busy, times_sec, count
+    global busy, times_sec, count, _cur_slot_name, _leave_dispatched
 
     with lock:
 
@@ -422,48 +401,45 @@ def local_move(orient, client, target_xyz, normalized_vector, save_protocol, fil
         busy = True
 
         chosen_slot = None
+        _leave_dispatched = False
         started = False
         finished = False
 
         try:
 
-            # Recheck the final median-derived target before reserving a slot or moving.
+            if not ensure_connected(client):
+                print("[ROBOT] Automatic reconnect failed — skipping pickup.")
+                return
+
             if not is_within_pickup_work_range(target_xyz):
                 print(f"[RANGE] Pickup skipped: robot XYZ outside work range: {target_xyz}")
                 return
 
             try:
-
+                _cur_slot_name = None
+                _leave_dispatched = False
                 chosen_slot, coords = select_placement_slot()
 
                 if chosen_slot is None or coords is None:
-
-                    print(
-                        "[TRAY] ERROR: "
-                        "No placement slot."
-                    )
-
+                    print("[TRAY] ERROR: No placement slot.")
                     return
 
-                client.SetFreeSlot(
-                    coords
-                )
-
-                print(
-                    f"[TRAY] FreeSlot stored: "
-                    f"{client.FreeSlot}"
-                )
+                client.SetFreeSlot(coords)
+                print(f"[TRAY] FreeSlot stored: {client.FreeSlot}")
 
             except Exception as exc:
-
-                print(
-                    f"[TRAY] ERROR selecting "
-                    f"free slot: {exc}"
-                )
-
+                print(f"[TRAY] ERROR selecting free slot: {exc}")
                 return
 
             client.MoveHome()
+            if not client.connected:
+                print("[ROBOT] MoveHome lost connection — retrying reconnect once...")
+                if not ensure_connected(client):
+                    return
+                client.MoveHome()
+                if not client.connected:
+                    print("[ROBOT] MoveHome still disconnected — aborting pickup.")
+                    return
 
             print(
                 "[ROBOT] Starting PickUpSequence..."
@@ -476,6 +452,15 @@ def local_move(orient, client, target_xyz, normalized_vector, save_protocol, fil
                 orient,
                 normalized_vector
             )
+            if not client.connected:
+                if _leave_dispatched:
+                    print("[ROBOT] PickUpSequence disconnected after Ask_LeavePosition — finalizing slot.")
+                    finished = True
+                    end_slot(chosen_slot, True)
+                else:
+                    print("[ROBOT] PickUpSequence disconnected before placement — freeing reserved slot.")
+                    started = False
+                return
 
             print(
                 "[ROBOT] PickUpSequence completed."
@@ -517,7 +502,7 @@ def local_move(orient, client, target_xyz, normalized_vector, save_protocol, fil
         finally:
             try:
                 if not finished:
-                    end_slot(chosen_slot, started)
+                    end_slot(chosen_slot if chosen_slot is not None else _cur_slot_name, started)
             finally:
                 with lock:
                     busy = False
@@ -525,14 +510,12 @@ def local_move(orient, client, target_xyz, normalized_vector, save_protocol, fil
 
 def choose_detection_model():
     model_by_input = {
-        # Original models disabled; retained here for reference.
         # "5": "v5",
         # "5s": "v5s",
         # "8": "v8",
-        # "11n": "11n",  # replaced by two explicit dataset choices
         "new5s": "new5s",
         "11n_small": "11n_small",
-        "11n_better": "11n_better",
+        "11nb": "11n_better",
     }
     while True:
         choice = input("Select 416 model: new5s / 11n_small / 11n_better: ").strip().lower()
@@ -540,7 +523,6 @@ def choose_detection_model():
         if model is not None:
             print(f"[MODEL] Selected {model}.")
             return model
-
 
 def run():
     global busy, times_sec
@@ -560,15 +542,55 @@ def run():
     client = Communication()
 
     def find_empty_slot_in_dishwasher():
+        global _leave_dispatched
         try:
-            if client.FreeSlot is not None:
-                print(f"[DYNAMIC TRAY] Returning pre-cached slot coordinates: {client.FreeSlot}")
-                return list(client.FreeSlot)
+            target_slot = _cur_slot_name
+            if target_slot is not None:
+                ref_map = tc.get_ref_robot_coords()
+                ref_coord = ref_map.get(target_slot)
+                live_coords = get_live_slot_coords(target_slot)
+
+                if ref_coord is not None and live_coords is not None:
+                    dx = round(live_coords[0] - ref_coord[0], 1)
+                    dy = round(live_coords[1] - ref_coord[1], 1)
+                    dz = round(live_coords[2] - ref_coord[2], 1)
+                    print("\n" + "="*60)
+                    print(f"[DEBUG ARUCO TRACKING] Slot '{target_slot}'")
+                    print(f"  • Reference (before move): {ref_coord}")
+                    print(f"  • Live slot (after move) : {live_coords}")
+                    print(f"  • Difference (delta)     : dX={dx} mm, dY={dy} mm, dZ={dz} mm")
+                    print("="*60 + "\n")
+                elif live_coords is not None:
+                    print(f"[DYNAMIC TRAY] Returning live updated slot coordinates for '{target_slot}': {live_coords}")
+
+                if live_coords is not None:
+                    client.FreeSlot = list(live_coords)
+                    _leave_dispatched = True
+                    return list(live_coords)
             chosen_slot, coords = select_placement_slot()
-            if coords is None:
-                print("[DYNAMIC TRAY] WARNING: No placement slot.")
-                return None
-            return coords
+            if coords is not None:
+                ref_map = tc.get_ref_robot_coords()
+                ref_coord = ref_map.get(chosen_slot)
+                if ref_coord is not None:
+                    dx = round(coords[0] - ref_coord[0], 1)
+                    dy = round(coords[1] - ref_coord[1], 1)
+                    dz = round(coords[2] - ref_coord[2], 1)
+                    print("\n" + "="*60)
+                    print(f"[DEBUG ARUCO TRACKING] Selected '{chosen_slot}'")
+                    print(f"  • Reference (before move): {ref_coord}")
+                    print(f"  • Live slot (after move) : {coords}")
+                    print(f"  • Difference (delta)     : dX={dx} mm, dY={dy} mm, dZ={dz} mm")
+                    print("="*60 + "\n")
+                client.FreeSlot = list(coords)
+                _leave_dispatched = True
+                return coords
+
+            if client.FreeSlot is not None:
+                print(f"[DYNAMIC TRAY] Fallback to pre-cached slot coordinates: {client.FreeSlot}")
+                return list(client.FreeSlot)
+
+            print("[DYNAMIC TRAY] WARNING: No placement slot available.")
+            return None
         except Exception as exc:
             print(f"[DYNAMIC TRAY ERROR] {exc}")
             return None
