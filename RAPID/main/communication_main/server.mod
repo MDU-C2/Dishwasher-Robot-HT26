@@ -31,7 +31,10 @@ PROC server_init()
     
     SocketCreate server_socket;
     
-    ! 1. Bind to "" (Listen on all local interfaces)
+    ! 1. Bind to real YuMi IP on hardware, or loopback on RobotStudio Virtual Controller
+    IF NOT RobOS() THEN
+        robot_bind_ip := "127.0.0.1";
+    ENDIF
     SocketBind server_socket, robot_bind_ip, port; 
     SocketListen server_socket;
     
@@ -46,7 +49,7 @@ ERROR
     IF ERRNO = ERR_SOCK_TIMEOUT THEN
         ! No PC connected yet - keep waiting instead of stopping the task
         RETRY;
-    ELSEIF robot_bind_ip <> "127.0.0.1" THEN
+    ELSEIF (NOT RobOS()) AND robot_bind_ip <> "127.0.0.1" THEN
         robot_bind_ip := "127.0.0.1";
         RETRY;
     ENDIF
