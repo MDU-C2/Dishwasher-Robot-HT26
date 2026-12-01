@@ -69,6 +69,9 @@ MODULE LeftArmMain
                 
             CASE flag_gripper_release: 
                 g_gripOut; 
+
+            CASE flag_gripper_moveto:
+                g_MoveTo shared_movement_left.mug.position.x;
                 
             CASE flag_move_home_target: 
                 moveToHomeTarget;
