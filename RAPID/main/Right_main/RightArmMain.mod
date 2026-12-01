@@ -79,6 +79,10 @@ MODULE RightArmMain
             CASE flag_gripper_release: !Open gripper to maximum (Requires YuMi lib)
             
                 g_gripOut; 
+
+            CASE flag_gripper_moveto: !Move gripper to exact opening width in mm (0..25)
+
+                g_MoveTo shared_movement_right.mug.position.x;
                 
             CASE flag_move_home_target: !Move to home_target
             
