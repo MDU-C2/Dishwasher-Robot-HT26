@@ -26,6 +26,7 @@ MODULE shared_vars_module
     
     PERS movement_vars shared_movement_left;
     PERS movement_vars shared_movement_right;
+    PERS bool cycleGripOutDone := FALSE;
     
     CONST num flag_ERROR := -1;
     CONST num flag_nothing:=0;
@@ -41,6 +42,7 @@ MODULE shared_vars_module
     CONST num flag_hand_over := 10;
     CONST num flag_move_calibration_home := 11;
     CONST num flag_move_calibration_outofway := 12;
+    CONST num flag_gripper_moveto := 13;
     
     PERS bool grip_ok_left:= FALSE;
     
