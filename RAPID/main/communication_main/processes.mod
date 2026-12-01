@@ -203,14 +203,8 @@ MODULE processes
         shared_movement_left.flag := flag_nothing;
         
         buffer := GetRobVector();
-        ! Set Z height: 55 for upward (normal.z = 1), 45 for downward
-        IF Round(buffer.normal.z \Dec:=1) = 1.0 THEN
-          !  buffer.position.z := 55;
-            TPWrite "Vision Mug: Upward (Z=55)";
-        ELSE
-         !   buffer.position.z := 45;
-            TPWrite "Vision Mug: Downward (Z=45)";
-        ENDIF
+        ! Keep Python z_compensate height; FetchMug enforces safe table/ceiling bounds
+        TPWrite "Vision Mug dynamic Z=" \Num:=buffer.position.z;
 
         ! DECISION LOGIC
         IF buffer.position.y < -10000 THEN
@@ -324,6 +318,7 @@ MODULE processes
 ! This procedure manages the transition from Handover to Placing
     PROC leaveSequence()
         VAR pos next_free_slot;
+        cycleGripOutDone := FALSE;
         
         ! 1. Request the free coordinate from the Python 2D script
         TPWrite "Requesting empty dishwasher slot from Python...";
@@ -338,7 +333,13 @@ MODULE processes
         shared_movement_right.flag := flag_leave_mug;
         shared_movement_right.wait_flag := TRUE;
         
-        ! 4. Wait for the Right Arm to finish placing and retreat
+        ! 4. Signal Python at the exact instant g_GripOut releases the mug (before WaitTime 0.2 & retreat)
+        WaitUntil cycleGripOutDone OR (shared_movement_right.wait_flag = FALSE);
+        IF cycleGripOutDone THEN
+            SocketSend client_socket\Str:="Ack_LeaveRelease";
+        ENDIF
+
+        ! 5. Wait for the Right Arm to finish retreating safely above the slot
         WaitUntil shared_movement_right.wait_flag = FALSE;
         
         TPWrite "Mug placed in free slot successfully.";
